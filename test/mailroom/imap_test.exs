@@ -1778,6 +1778,213 @@ defmodule Mailroom.IMAPTest do
     IMAP.logout(client)
   end
 
+  test "APPEND holds back commands until its literal is sent" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {5}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("First\r\n", "A002 OK APPEND completed\r\n")
+      |> TestServer.on("A003 APPEND \"Drafts\" {6}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("Second\r\n", "A003 OK APPEND completed\r\n")
+      |> TestServer.on("A004 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A004 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    [first, second, logout] =
+      queue_requests(client, [
+        fn -> IMAP.append(client, "Sent", "First") end,
+        fn -> IMAP.append(client, "Drafts", "Second") end,
+        fn -> IMAP.logout(client) end
+      ])
+
+    assert client == Task.await(first)
+    assert client == Task.await(second)
+    assert client == Task.await(logout)
+  end
+
+  test "APPEND replies to held requests answered at once" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {2}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("Hi\r\n", "A002 OK APPEND completed\r\n")
+      |> TestServer.on("A003 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A003 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    [append, email_count, logout] =
+      queue_requests(client, [
+        fn -> IMAP.append(client, "Sent", "Hi") end,
+        fn -> IMAP.email_count(client) end,
+        fn -> IMAP.logout(client) end
+      ])
+
+    assert client == Task.await(append)
+    assert 0 == Task.await(email_count)
+    assert client == Task.await(logout)
+  end
+
+  test "APPEND holds back casts until its literal is sent" do
+    server = TestServer.start(ssl: true)
+    test_pid = self()
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {2}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("Hi\r\n", "A002 OK APPEND completed\r\n")
+      |> TestServer.on("A003 IDLE\r\n", "+ idling\r\n")
+      |> TestServer.on("DONE\r\n", "A003 OK IDLE terminated\r\n")
+      |> TestServer.on("A004 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A004 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    [append, _idle] =
+      queue_requests(client, [
+        fn -> IMAP.append(client, "Sent", "Hi") end,
+        fn -> IMAP.idle(client, test_pid, :idle_done) end
+      ])
+
+    assert client == Task.await(append)
+
+    IMAP.cancel_idle(client)
+    assert_receive :idle_done
+
+    IMAP.logout(client)
+  end
+
+  test "APPEND rejected sends the requests held meanwhile" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on(
+        "A002 APPEND \"Missing\" {2}\r\n",
+        "A002 NO [TRYCREATE] Mailbox doesn't exist\r\n"
+      )
+      |> TestServer.on("A003 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A003 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    [append, logout] =
+      queue_requests(client, [
+        fn ->
+          assert_raise Mailroom.IMAP.CommandError, fn -> IMAP.append(client, "Missing", "Hi") end
+        end,
+        fn -> IMAP.logout(client) end
+      ])
+
+    Task.await(append)
+    assert client == Task.await(logout)
+  end
+
+  test "APPEND rejected after its literal keeps the next APPEND waiting" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {5}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("First\r\n", "A002 NO [OVERQUOTA] Quota exceeded\r\n")
+      |> TestServer.on("A003 APPEND \"Drafts\" {6}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("Second\r\n", "A003 OK APPEND completed\r\n")
+      |> TestServer.on("A004 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A004 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    # The second APPEND is sent right after the first literal, so it waits for
+    # its "+" when the first is rejected
+    [first, second, logout] =
+      queue_requests(client, [
+        fn ->
+          assert_raise Mailroom.IMAP.CommandError, ~r/OVERQUOTA/, fn ->
+            IMAP.append(client, "Sent", "First")
+          end
+        end,
+        fn -> IMAP.append(client, "Drafts", "Second") end,
+        fn -> IMAP.logout(client) end
+      ])
+
+    Task.await(first)
+    assert client == Task.await(second)
+    assert client == Task.await(logout)
+  end
+
   test "APPEND with invalid arguments raises without affecting the connection" do
     server = TestServer.start(ssl: true)
 
@@ -1816,6 +2023,34 @@ defmodule Mailroom.IMAPTest do
     assert client == IMAP.append(client, :inbox, "Hi")
 
     IMAP.logout(client)
+  end
+
+  # Starts each function as a task while the client is suspended, so all
+  # their requests are queued before the client handles the first: the others
+  # then arrive while a first APPEND still waits for the server's "+"
+  defp queue_requests(client, funs) do
+    :sys.suspend(client)
+
+    tasks =
+      funs
+      |> Enum.with_index(1)
+      |> Enum.map(fn {fun, queue_len} ->
+        task = Task.async(fun)
+        await_message_queue_len(client, queue_len)
+
+        task
+      end)
+
+    :sys.resume(client)
+
+    tasks
+  end
+
+  defp await_message_queue_len(pid, len) do
+    if Process.info(pid, :message_queue_len) != {:message_queue_len, len} do
+      Process.sleep(1)
+      await_message_queue_len(pid, len)
+    end
   end
 
   test "UID COPY" do

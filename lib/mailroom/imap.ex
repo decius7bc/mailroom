@@ -29,7 +29,9 @@ defmodule Mailroom.IMAP do
               idle_caller: nil,
               idle_reply_msg: nil,
               idle_timer: nil,
-              literal: nil
+              literal: nil,
+              literal_wait: nil,
+              pending: []
   end
 
   @moduledoc """
@@ -249,8 +251,9 @@ defmodule Mailroom.IMAP do
   Appends a message to a mailbox (`APPEND`), optionally with flags.
 
   The message is the raw RFC 822 content, with CRLF line endings. It's
-  sent as a synchronizing literal once the server asks for it. Raises a
-  `Mailroom.IMAP.CommandError` if the server rejects it, e.g. as the
+  sent as a synchronizing literal once the server asks for it; other
+  commands sent to the client in the meantime wait until it's sent. Raises
+  a `Mailroom.IMAP.CommandError` if the server rejects it, e.g. as the
   mailbox doesn't exist or its quota is exceeded.
 
   The mailbox is a name or `:inbox`. Raises an `ArgumentError` for a `:date`
@@ -358,6 +361,11 @@ defmodule Mailroom.IMAP do
   def init(opts) do
     {:ok, %State{debug: opts.debug, ssl: opts.ssl}}
   end
+
+  # While an APPEND waits for the server to ask for its literal, anything sent
+  # would be read as part of the literal, so other requests wait their turn
+  def handle_call(request, from, %{literal: literal} = state) when is_binary(literal),
+    do: {:noreply, hold(state, {:call, request, from})}
 
   def handle_call({:connect, server, port, ssl_opts}, from, state) do
     server
@@ -475,8 +483,12 @@ defmodule Mailroom.IMAP do
      )}
   end
 
-  def handle_call({:append, command, message}, from, state),
-    do: {:noreply, send_command(from, command, %{state | literal: message})}
+  def handle_call({:append, command, message}, from, state) do
+    literal_wait = cmd_tag(state.cmd_number)
+
+    {:noreply,
+     send_command(from, command, %{state | literal: message, literal_wait: literal_wait})}
+  end
 
   def handle_call(:expunge, from, state),
     do: {:noreply, send_command(from, "EXPUNGE", state)}
@@ -518,6 +530,9 @@ defmodule Mailroom.IMAP do
 
   def handle_call(:state, _from, %{state: connection_state} = state),
     do: {:reply, connection_state, state}
+
+  def handle_cast(request, %{literal: literal} = state) when is_binary(literal),
+    do: {:noreply, hold(state, {:cast, request})}
 
   def handle_cast({:idle, timeout, reply_to, reply_with}, state) do
     timer = Process.send_after(self(), :idle_timeout, timeout)
@@ -701,12 +716,12 @@ defmodule Mailroom.IMAP do
 
   # The server is ready for the literal of an APPEND, e.g. after
   # `A002 APPEND "Sent" {2}` it answers `+ Ready for literal data`: sends
-  # "Hi\r\n"
+  # "Hi\r\n" and then whatever requests were held meanwhile
   defp handle_response(<<"+", _rest::binary>>, %{literal: literal, socket: socket} = state)
        when is_binary(literal) do
     :ok = Socket.send(socket, [literal, "\r\n"])
 
-    {:noreply, %{state | literal: nil}}
+    {:noreply, release_pending(clear_literal(state))}
   end
 
   defp handle_response(<<"+ idling", _rest::binary>>, state),
@@ -1072,14 +1087,80 @@ defmodule Mailroom.IMAP do
     {:noreply, send_command(caller, "LOGOUT", %{state | temp: {:error, msg}})}
   end
 
-  # Possibly rejected before its literal was sent, e.g. for a missing mailbox
-  # (`A002 NO [TRYCREATE] Mailbox doesn't exist`): replies the error and drops
-  # the literal
-  defp process_command_error(cmd_tag, %{command: "APPEND", caller: caller}, msg, state),
-    do: send_error(caller, msg, %{remove_command_from_state(state, cmd_tag) | literal: nil})
+  # Rejected before its literal was sent, e.g. for a missing mailbox
+  # (`A002 NO [TRYCREATE] Mailbox doesn't exist`): replies the error, drops the
+  # literal, and sends the requests held meanwhile
+  defp process_command_error(
+         cmd_tag,
+         %{command: "APPEND", caller: caller},
+         msg,
+         %{literal_wait: cmd_tag} = state
+       ) do
+    {:noreply, state} = send_error(caller, msg, remove_command_from_state(state, cmd_tag))
+
+    {:noreply, release_pending(clear_literal(state))}
+  end
 
   defp process_command_error(cmd_tag, %{caller: caller}, msg, state),
     do: send_error(caller, msg, remove_command_from_state(state, cmd_tag))
+
+  # Queues a request until the literal of an APPEND is sent:
+  #
+  #     hold(%{state | pending: []}, {:call, :expunge, from})
+  #     #=> %{state | pending: [{:call, :expunge, from}]}
+  #
+  #     hold(state, {:cast, {:idle, 1_500_000, pid, :new_mail}})
+  #     #=> %{state | pending: state.pending ++ [{:cast, {:idle, ...}}]}
+  defp hold(%{pending: pending} = state, request),
+    do: %{state | pending: pending ++ [request]}
+
+  # Replays the held requests in order; if one is another APPEND, the rest
+  # are held again until its literal is sent:
+  #
+  #     release_pending(%{state | literal: nil, pending: [{:call, :logout, from}]})
+  #     # sends "A005 LOGOUT", returns the state with LOGOUT in cmd_map
+  #
+  #     release_pending(%{state | literal: nil, pending: [
+  #       {:call, {:append, ["APPEND", " ", ~S("Drafts"), "", "", " {", "2", "}"], "Hi"}, from1},
+  #       {:call, :logout, from2}
+  #     ]})
+  #     # sends "A005 APPEND \"Drafts\" {2}", returns the state with
+  #     # literal: "Hi" and pending: [{:call, :logout, from2}]
+  defp release_pending(%{pending: pending} = state),
+    do: Enum.reduce(pending, %{state | pending: []}, &replay/2)
+
+  # Runs one held request as if it had just arrived, replying directly for
+  # calls answered at once and returning the new state:
+  #
+  #     replay({:call, :email_count, from}, state)
+  #     # replies state.exists to from, returns state
+  #
+  #     replay({:call, :expunge, from}, state)
+  #     # sends "A005 EXPUNGE", returns the state with EXPUNGE in cmd_map
+  defp replay({:call, request, from}, state) do
+    case handle_call(request, from, state) do
+      {:noreply, state} ->
+        state
+
+      {:reply, reply, state} ->
+        GenServer.reply(from, reply)
+
+        state
+    end
+  end
+
+  defp replay({:cast, request}, state) do
+    {:noreply, state} = handle_cast(request, state)
+
+    state
+  end
+
+  # Drops the literal of an APPEND once sent or rejected:
+  #
+  #     clear_literal(%{state | literal: "Hi", literal_wait: "A002"})
+  #     #=> %{state | literal: nil, literal_wait: nil}
+  defp clear_literal(state),
+    do: %{state | literal: nil, literal_wait: nil}
 
   defp remove_command_from_state(%{cmd_map: cmd_map} = state, cmd_tag),
     do: %{state | cmd_map: Map.delete(cmd_map, cmd_tag)}
@@ -1089,7 +1170,7 @@ defmodule Mailroom.IMAP do
          message,
          %{socket: socket, cmd_number: cmd_number, cmd_map: cmd_map, mode: mode} = state
        ) do
-    cmd_tag = "A#{String.pad_leading(Integer.to_string(cmd_number), 3, "0")}"
+    cmd_tag = cmd_tag(cmd_number)
     command = hd(List.wrap(message))
     message = uid_command(message, mode)
     :ok = Socket.send(socket, [cmd_tag, " ", message, "\r\n"])
@@ -1100,6 +1181,12 @@ defmodule Mailroom.IMAP do
         cmd_map: Map.put_new(cmd_map, cmd_tag, %{command: hd(List.wrap(command)), caller: caller})
     }
   end
+
+  # The tag of a command by its number:
+  #
+  #     cmd_tag(7)
+  #     #=> "A007"
+  defp cmd_tag(cmd_number), do: "A#{String.pad_leading(Integer.to_string(cmd_number), 3, "0")}"
 
   defp uid_command([command | _] = message, :uid)
        when command in ["FETCH", "SEARCH", "STORE", "COPY"] do
