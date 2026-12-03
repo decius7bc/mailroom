@@ -247,6 +247,7 @@ defmodule Mailroom.IMAP do
   def copy(pid, sequence, mailbox_name),
     do: GenServer.call(pid, {:copy, sequence, mailbox_name}) |> ok!(pid, "COPY")
 
+  @append_timeout 60_000
   @append_ask_timeout 15_000
 
   @doc ~S"""
@@ -270,7 +271,7 @@ defmodule Mailroom.IMAP do
   used safely anymore.
 
   The mailbox is a name or `:inbox`. Raises an `ArgumentError` for a `:date`
-  that isn't a `DateTime` or an invalid `:ask_timeout`, and a
+  that isn't a `DateTime` or an invalid `:timeout` or `:ask_timeout`, and a
   `FunctionClauseError` for an unknown flag, without affecting the connection.
 
   Returns the client, so calls can be piped.
@@ -278,6 +279,12 @@ defmodule Mailroom.IMAP do
   ## Options
    - `:date` - (`DateTime`) the internal date to give the message, e.g. the
      date it was originally received. Defaults to the server's current time.
+   - `:timeout` - (non-negative integer or `:infinity`) number of milliseconds
+     to wait for the whole APPEND: the server asking for the message, sending
+     it and the server accepting it. Exits the caller when exceeded, like
+     `GenServer.call/3`, while the APPEND itself may still complete. Keep it
+     above `:ask_timeout`, so a server that never asks for the message raises
+     instead. Defaults to `60_000` (1 minute).
    - `:ask_timeout` - (non-negative integer) number of milliseconds to wait
      for the server to ask for the message, before closing the connection.
      Defaults to `15_000` (15 seconds).
@@ -289,6 +296,10 @@ defmodule Mailroom.IMAP do
       client
       |> IMAP.append("Sent", "Subject: Hello\r\n\r\nHi", [:seen])
       |> IMAP.logout()
+
+  Allow more time for a large message over a slow connection:
+
+      IMAP.append(client, "Sent", large_message, [:seen], timeout: 300_000)
 
   Keep the date a message was originally received when archiving it:
 
@@ -307,10 +318,12 @@ defmodule Mailroom.IMAP do
           binary(),
           [atom() | String.t()],
           date: DateTime.t(),
+          timeout: timeout(),
           ask_timeout: non_neg_integer()
         ) :: GenServer.server()
   def append(pid, mailbox_name, message, flags \\ [], opts \\ [])
       when (is_binary(mailbox_name) or mailbox_name == :inbox) and is_binary(message) do
+    timeout = append_timeout(Keyword.get(opts, :timeout, @append_timeout))
     ask_timeout = append_ask_timeout(Keyword.get(opts, :ask_timeout, @append_ask_timeout))
 
     # Built here, so invalid arguments raise for the caller, not in the client
@@ -326,7 +339,7 @@ defmodule Mailroom.IMAP do
     ]
 
     pid
-    |> GenServer.call({:append, command, message, ask_timeout})
+    |> GenServer.call({:append, command, message, ask_timeout}, timeout)
     |> ok!(pid, "APPEND")
   end
 
@@ -877,6 +890,25 @@ defmodule Mailroom.IMAP do
 
   defp append_date(date),
     do: raise(ArgumentError, "expected :date to be a DateTime, got: #{inspect(date)}")
+
+  # The time to wait for an APPEND, as given to GenServer.call/3:
+  #
+  #     append_timeout(300_000)
+  #     #=> 300_000
+  #
+  #     append_timeout(:infinity)
+  #     #=> :infinity
+  #
+  #     append_timeout(-1)
+  #     ** (ArgumentError) expected :timeout to be a non-negative integer or :infinity, got: -1
+  defp append_timeout(timeout)
+       when (is_integer(timeout) and timeout >= 0) or timeout == :infinity,
+       do: timeout
+
+  defp append_timeout(timeout) do
+    raise ArgumentError,
+          "expected :timeout to be a non-negative integer or :infinity, got: #{inspect(timeout)}"
+  end
 
   # The time to wait for the server to ask for the literal of an APPEND:
   #

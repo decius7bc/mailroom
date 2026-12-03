@@ -1775,7 +1775,7 @@ defmodule Mailroom.IMAPTest do
                debug: @debug
              )
 
-    assert client == IMAP.append(client, "Archive", "Hi", [], date: date)
+    assert client == IMAP.append(client, "Archive", "Hi", [], date: date, timeout: :infinity)
 
     IMAP.logout(client)
   end
@@ -2032,6 +2032,42 @@ defmodule Mailroom.IMAPTest do
     assert log =~ "didn't ask for the message of A002 APPEND within 100ms"
   end
 
+  test "APPEND with timeout exits the caller once exceeded" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {2}\r\n", "")
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    monitor = Process.monitor(client)
+
+    log =
+      capture_log(fn ->
+        assert {:timeout, {GenServer, :call, _}} =
+                 catch_exit(IMAP.append(client, "Sent", "Hi", [], timeout: 50, ask_timeout: 300))
+
+        # The caller gave up before :ask_timeout, which still closes the connection
+        assert Process.alive?(client)
+        assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 1_000
+      end)
+
+    assert log =~ "didn't ask for the message of A002 APPEND within 300ms"
+  end
+
   test "APPEND ignores a timeout fired just as its literal was sent" do
     server = TestServer.start(ssl: true)
 
@@ -2097,6 +2133,10 @@ defmodule Mailroom.IMAPTest do
                  fn ->
                    IMAP.append(client, "Sent", "Hi", [], date: ~N[2026-03-05 09:05:07])
                  end
+
+    assert_raise ArgumentError,
+                 "expected :timeout to be a non-negative integer or :infinity, got: \"5s\"",
+                 fn -> IMAP.append(client, "Sent", "Hi", [], timeout: "5s") end
 
     assert_raise ArgumentError,
                  "expected :ask_timeout to be a non-negative integer, got: :infinity",
