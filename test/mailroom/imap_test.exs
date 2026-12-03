@@ -6,6 +6,8 @@ defmodule Mailroom.IMAPTest do
   alias Mailroom.IMAP.Envelope
   alias Mailroom.IMAP.BodyStructure.Part
 
+  import ExUnit.CaptureLog
+
   @debug false
 
   test "STARTTLS" do
@@ -1985,6 +1987,85 @@ defmodule Mailroom.IMAPTest do
     assert client == Task.await(logout)
   end
 
+  test "APPEND closes the connection if the server doesn't ask for the literal" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {2}\r\n", "")
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    monitor = Process.monitor(client)
+
+    log =
+      capture_log(fn ->
+        [append, logout] =
+          queue_requests(client, [
+            fn ->
+              assert_raise Mailroom.IMAP.CommandError, ~r/timed out/, fn ->
+                IMAP.append(client, "Sent", "Hi", [], ask_timeout: 100)
+              end
+            end,
+            fn -> catch_exit(IMAP.logout(client)) end
+          ])
+
+        Task.await(append)
+
+        # The held LOGOUT is never sent; it exits as for any closed connection
+        assert {:normal, _} = Task.await(logout)
+        assert_receive {:DOWN, ^monitor, :process, ^client, :normal}
+      end)
+
+    assert log =~ "didn't ask for the message of A002 APPEND within 100ms"
+  end
+
+  test "APPEND ignores a timeout fired just as its literal was sent" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"Sent\" {2}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("Hi\r\n", "A002 OK APPEND completed\r\n")
+      |> TestServer.on("A003 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A003 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    assert client == IMAP.append(client, "Sent", "Hi")
+
+    # As if the timer fired before clear_literal/1 could cancel it
+    send(client, {:literal_timeout, make_ref()})
+
+    IMAP.logout(client)
+  end
+
   test "APPEND with invalid arguments raises without affecting the connection" do
     server = TestServer.start(ssl: true)
 
@@ -2016,6 +2097,10 @@ defmodule Mailroom.IMAPTest do
                  fn ->
                    IMAP.append(client, "Sent", "Hi", [], date: ~N[2026-03-05 09:05:07])
                  end
+
+    assert_raise ArgumentError,
+                 "expected :ask_timeout to be a non-negative integer, got: :infinity",
+                 fn -> IMAP.append(client, "Sent", "Hi", [], ask_timeout: :infinity) end
 
     assert_raise FunctionClauseError, fn -> IMAP.append(client, "Sent", "Hi", [:unknown]) end
     assert_raise FunctionClauseError, fn -> IMAP.append(client, :sent, "Hi") end

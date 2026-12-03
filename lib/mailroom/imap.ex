@@ -247,6 +247,8 @@ defmodule Mailroom.IMAP do
   def copy(pid, sequence, mailbox_name),
     do: GenServer.call(pid, {:copy, sequence, mailbox_name}) |> ok!(pid, "COPY")
 
+  @append_ask_timeout 15_000
+
   @doc ~S"""
   Appends a message to a mailbox (`APPEND`), optionally with flags.
 
@@ -256,15 +258,29 @@ defmodule Mailroom.IMAP do
   a `Mailroom.IMAP.CommandError` if the server rejects it, e.g. as the
   mailbox doesn't exist or its quota is exceeded.
 
+  Waiting commands keep their own call timeouts, mostly the default 5
+  seconds, while the server may take up to `:ask_timeout` to ask for the
+  message. A caller that times out meanwhile exits, but its command is
+  still sent afterwards: e.g. an `expunge/1` the caller considers failed may
+  still remove messages.
+
+  If the server doesn't ask for the message within `:ask_timeout`, raises a
+  `Mailroom.IMAP.CommandError` and closes the connection: the server may
+  still read whatever is sent next as the message, so the connection can't be
+  used safely anymore.
+
   The mailbox is a name or `:inbox`. Raises an `ArgumentError` for a `:date`
-  that isn't a `DateTime`, and a `FunctionClauseError` for an unknown flag,
-  without affecting the connection.
+  that isn't a `DateTime` or an invalid `:ask_timeout`, and a
+  `FunctionClauseError` for an unknown flag, without affecting the connection.
 
   Returns the client, so calls can be piped.
 
   ## Options
    - `:date` - (`DateTime`) the internal date to give the message, e.g. the
      date it was originally received. Defaults to the server's current time.
+   - `:ask_timeout` - (non-negative integer) number of milliseconds to wait
+     for the server to ask for the message, before closing the connection.
+     Defaults to `15_000` (15 seconds).
 
   ## Examples
 
@@ -290,10 +306,13 @@ defmodule Mailroom.IMAP do
           String.t() | :inbox,
           binary(),
           [atom() | String.t()],
-          date: DateTime.t()
+          date: DateTime.t(),
+          ask_timeout: non_neg_integer()
         ) :: GenServer.server()
   def append(pid, mailbox_name, message, flags \\ [], opts \\ [])
       when (is_binary(mailbox_name) or mailbox_name == :inbox) and is_binary(message) do
+    ask_timeout = append_ask_timeout(Keyword.get(opts, :ask_timeout, @append_ask_timeout))
+
     # Built here, so invalid arguments raise for the caller, not in the client
     command = [
       "APPEND",
@@ -307,7 +326,7 @@ defmodule Mailroom.IMAP do
     ]
 
     pid
-    |> GenServer.call({:append, command, message})
+    |> GenServer.call({:append, command, message, ask_timeout})
     |> ok!(pid, "APPEND")
   end
 
@@ -483,8 +502,10 @@ defmodule Mailroom.IMAP do
      )}
   end
 
-  def handle_call({:append, command, message}, from, state) do
-    literal_wait = cmd_tag(state.cmd_number)
+  def handle_call({:append, command, message, ask_timeout}, from, state) do
+    ref = make_ref()
+    timer = Process.send_after(self(), {:literal_timeout, ref}, ask_timeout)
+    literal_wait = {cmd_tag(state.cmd_number), ref, timer, ask_timeout}
 
     {:noreply,
      send_command(from, command, %{state | literal: message, literal_wait: literal_wait})}
@@ -560,6 +581,29 @@ defmodule Mailroom.IMAP do
     cancel_idle(socket, nil)
     {:noreply, state}
   end
+
+  # The server never asked for the literal of an APPEND. It may still read
+  # whatever is sent next as the literal, so the connection is closed; held
+  # requests exit as for any closed connection
+  def handle_info(
+        {:literal_timeout, ref},
+        %{literal_wait: {cmd_tag, ref, _timer, ask_timeout}, cmd_map: cmd_map} = state
+      ) do
+    Logger.warning(
+      "IMAP server didn't ask for the message of #{cmd_tag} APPEND within #{ask_timeout}ms, closing the connection"
+    )
+
+    GenServer.reply(
+      cmd_map[cmd_tag].caller,
+      {:error, "timed out waiting for the server to ask for the message"}
+    )
+
+    {:stop, :normal, state}
+  end
+
+  # Fired after its literal was sent or rejected
+  def handle_info({:literal_timeout, _ref}, state),
+    do: {:noreply, state}
 
   def handle_info({:ssl_closed, _}, state) do
     # SSL connection closed - this is normal when logging out
@@ -834,6 +878,21 @@ defmodule Mailroom.IMAP do
   defp append_date(date),
     do: raise(ArgumentError, "expected :date to be a DateTime, got: #{inspect(date)}")
 
+  # The time to wait for the server to ask for the literal of an APPEND:
+  #
+  #     append_ask_timeout(15_000)
+  #     #=> 15_000
+  #
+  #     append_ask_timeout(:infinity)
+  #     ** (ArgumentError) expected :ask_timeout to be a non-negative integer, got: :infinity
+  defp append_ask_timeout(ask_timeout) when is_integer(ask_timeout) and ask_timeout >= 0,
+    do: ask_timeout
+
+  defp append_ask_timeout(ask_timeout) do
+    raise ArgumentError,
+          "expected :ask_timeout to be a non-negative integer, got: #{inspect(ask_timeout)}"
+  end
+
   defp store_silent([]), do: ""
 
   defp store_silent([{:silent, _} | _tail]),
@@ -1094,7 +1153,7 @@ defmodule Mailroom.IMAP do
          cmd_tag,
          %{command: "APPEND", caller: caller},
          msg,
-         %{literal_wait: cmd_tag} = state
+         %{literal_wait: {cmd_tag, _ref, _timer, _ask_timeout}} = state
        ) do
     {:noreply, state} = send_error(caller, msg, remove_command_from_state(state, cmd_tag))
 
@@ -1121,7 +1180,7 @@ defmodule Mailroom.IMAP do
   #     # sends "A005 LOGOUT", returns the state with LOGOUT in cmd_map
   #
   #     release_pending(%{state | literal: nil, pending: [
-  #       {:call, {:append, ["APPEND", " ", ~S("Drafts"), "", "", " {", "2", "}"], "Hi"}, from1},
+  #       {:call, {:append, ["APPEND", " ", ~S("Drafts"), "", "", " {", "2", "}"], "Hi", 15_000}, from1},
   #       {:call, :logout, from2}
   #     ]})
   #     # sends "A005 APPEND \"Drafts\" {2}", returns the state with
@@ -1155,12 +1214,15 @@ defmodule Mailroom.IMAP do
     state
   end
 
-  # Drops the literal of an APPEND once sent or rejected:
+  # Drops the literal of an APPEND once sent or rejected, and its timeout:
   #
-  #     clear_literal(%{state | literal: "Hi", literal_wait: "A002"})
+  #     clear_literal(%{state | literal: "Hi", literal_wait: {"A002", ref, timer, 15_000}})
   #     #=> %{state | literal: nil, literal_wait: nil}
-  defp clear_literal(state),
-    do: %{state | literal: nil, literal_wait: nil}
+  defp clear_literal(%{literal_wait: {_cmd_tag, _ref, timer, _ask_timeout}} = state) do
+    Process.cancel_timer(timer)
+
+    %{state | literal: nil, literal_wait: nil}
+  end
 
   defp remove_command_from_state(%{cmd_map: cmd_map} = state, cmd_tag),
     do: %{state | cmd_map: Map.delete(cmd_map, cmd_tag)}
