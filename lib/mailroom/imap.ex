@@ -28,7 +28,8 @@ defmodule Mailroom.IMAP do
               mailbox: nil,
               idle_caller: nil,
               idle_reply_msg: nil,
-              idle_timer: nil
+              idle_timer: nil,
+              literal: nil
   end
 
   @moduledoc """
@@ -244,6 +245,69 @@ defmodule Mailroom.IMAP do
   def copy(pid, sequence, mailbox_name),
     do: GenServer.call(pid, {:copy, sequence, mailbox_name}) |> ok!(pid, "COPY")
 
+  @doc ~S"""
+  Appends a message to a mailbox (`APPEND`), optionally with flags.
+
+  The message is the raw RFC 822 content, with CRLF line endings. It's
+  sent as a synchronizing literal once the server asks for it. Raises a
+  `Mailroom.IMAP.CommandError` if the server rejects it, e.g. as the
+  mailbox doesn't exist or its quota is exceeded.
+
+  The mailbox is a name or `:inbox`. Raises an `ArgumentError` for a `:date`
+  that isn't a `DateTime`, and a `FunctionClauseError` for an unknown flag,
+  without affecting the connection.
+
+  Returns the client, so calls can be piped.
+
+  ## Options
+   - `:date` - (`DateTime`) the internal date to give the message, e.g. the
+     date it was originally received. Defaults to the server's current time.
+
+  ## Examples
+
+  Store a sent message, marked as read:
+
+      client
+      |> IMAP.append("Sent", "Subject: Hello\r\n\r\nHi", [:seen])
+      |> IMAP.logout()
+
+  Keep the date a message was originally received when archiving it:
+
+      IMAP.append(client, "Archive", message, [], date: ~U[2026-03-05 09:05:07Z])
+      # sends: APPEND "Archive" " 5-Mar-2026 09:05:07 +0000" {...}
+
+  A missing mailbox raises:
+
+      IMAP.append(client, "Missing", message)
+      ** (Mailroom.IMAP.CommandError) IMAP APPEND failed: [TRYCREATE] Mailbox doesn't exist
+
+  """
+  @spec append(
+          GenServer.server(),
+          String.t() | :inbox,
+          binary(),
+          [atom() | String.t()],
+          date: DateTime.t()
+        ) :: GenServer.server()
+  def append(pid, mailbox_name, message, flags \\ [], opts \\ [])
+      when (is_binary(mailbox_name) or mailbox_name == :inbox) and is_binary(message) do
+    # Built here, so invalid arguments raise for the caller, not in the client
+    command = [
+      "APPEND",
+      " ",
+      quote_string(append_mailbox(mailbox_name)),
+      append_flags(flags),
+      append_date(Keyword.get(opts, :date)),
+      " {",
+      Integer.to_string(byte_size(message)),
+      "}"
+    ]
+
+    pid
+    |> GenServer.call({:append, command, message})
+    |> ok!(pid, "APPEND")
+  end
+
   def expunge(pid),
     do: GenServer.call(pid, :expunge) |> ok!(pid, "EXPUNGE")
 
@@ -410,6 +474,9 @@ defmodule Mailroom.IMAP do
        state
      )}
   end
+
+  def handle_call({:append, command, message}, from, state),
+    do: {:noreply, send_command(from, command, %{state | literal: message})}
 
   def handle_call(:expunge, from, state),
     do: {:noreply, send_command(from, "EXPUNGE", state)}
@@ -632,6 +699,16 @@ defmodule Mailroom.IMAP do
     end
   end
 
+  # The server is ready for the literal of an APPEND, e.g. after
+  # `A002 APPEND "Sent" {2}` it answers `+ Ready for literal data`: sends
+  # "Hi\r\n"
+  defp handle_response(<<"+", _rest::binary>>, %{literal: literal, socket: socket} = state)
+       when is_binary(literal) do
+    :ok = Socket.send(socket, [literal, "\r\n"])
+
+    {:noreply, %{state | literal: nil}}
+  end
+
   defp handle_response(<<"+ idling", _rest::binary>>, state),
     do: {:noreply, state}
 
@@ -705,6 +782,42 @@ defmodule Mailroom.IMAP do
 
   defp to_sequence(%Range{first: first, last: last}),
     do: [Integer.to_string(first), ":", Integer.to_string(last)]
+
+  # The mailbox of an APPEND:
+  #
+  #     append_mailbox(:inbox)
+  #     #=> "INBOX"
+  #
+  #     append_mailbox("Sent")
+  #     #=> "Sent"
+  defp append_mailbox(:inbox), do: "INBOX"
+  defp append_mailbox(mailbox_name), do: mailbox_name
+
+  # The optional flag list of an APPEND, with its leading space:
+  #
+  #     append_flags([])
+  #     #=> ""
+  #
+  #     append_flags([:seen, :flagged])
+  #     #=> [" ", ["(", "\\Seen", " ", "\\Flagged", ")"]]
+  defp append_flags([]), do: ""
+  defp append_flags(flags), do: [" ", flags_to_list(flags)]
+
+  # The optional date-time of an APPEND, quoted and with its leading space:
+  #
+  #     append_date(nil)
+  #     #=> ""
+  #
+  #     append_date(~U[2026-03-05 09:05:07Z])
+  #     #=> [" \"", " 5-Mar-2026 09:05:07 +0000", "\""]
+  #
+  #     append_date(~N[2026-03-05 09:05:07])
+  #     ** (ArgumentError) expected :date to be a DateTime, got: ~N[2026-03-05 09:05:07]
+  defp append_date(nil), do: ""
+  defp append_date(%DateTime{} = date), do: [" \"", format_timestamp(date), "\""]
+
+  defp append_date(date),
+    do: raise(ArgumentError, "expected :date to be a DateTime, got: #{inspect(date)}")
 
   defp store_silent([]), do: ""
 
@@ -908,6 +1021,9 @@ defmodule Mailroom.IMAP do
   defp process_command_response(cmd_tag, %{command: "COPY", caller: caller}, msg, state),
     do: send_reply(caller, msg, remove_command_from_state(state, cmd_tag))
 
+  defp process_command_response(cmd_tag, %{command: "APPEND", caller: caller}, msg, state),
+    do: send_reply(caller, msg, remove_command_from_state(state, cmd_tag))
+
   defp process_command_response(cmd_tag, %{command: "EXPUNGE", caller: caller}, msg, state),
     do: send_reply(caller, msg, remove_command_from_state(state, cmd_tag))
 
@@ -955,6 +1071,12 @@ defmodule Mailroom.IMAP do
     state = remove_command_from_state(state, cmd_tag)
     {:noreply, send_command(caller, "LOGOUT", %{state | temp: {:error, msg}})}
   end
+
+  # Possibly rejected before its literal was sent, e.g. for a missing mailbox
+  # (`A002 NO [TRYCREATE] Mailbox doesn't exist`): replies the error and drops
+  # the literal
+  defp process_command_error(cmd_tag, %{command: "APPEND", caller: caller}, msg, state),
+    do: send_error(caller, msg, %{remove_command_from_state(state, cmd_tag) | literal: nil})
 
   defp process_command_error(cmd_tag, %{caller: caller}, msg, state),
     do: send_error(caller, msg, remove_command_from_state(state, cmd_tag))

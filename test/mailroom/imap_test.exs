@@ -1658,6 +1658,166 @@ defmodule Mailroom.IMAPTest do
     IMAP.logout(client)
   end
 
+  test "APPEND" do
+    server = TestServer.start(ssl: true)
+    message = "Subject: Hello\r\n\r\nHi"
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on(
+        "A002 APPEND \"Sent\" (\\Seen) {#{byte_size(message)}}\r\n",
+        "+ Ready for literal data\r\n"
+      )
+      |> TestServer.on(
+        ["Subject: Hello\r\n", "\r\n", "Hi\r\n"],
+        "A002 OK [APPENDUID 1474976037 7] APPEND completed\r\n"
+      )
+      |> TestServer.on("A003 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A003 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    assert client == IMAP.append(client, "Sent", message, [:seen])
+
+    IMAP.logout(client)
+  end
+
+  test "APPEND rejected" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.tagged(
+        "APPEND \"Missing\" {2}\r\n",
+        "NO [TRYCREATE] Mailbox doesn't exist\r\n"
+      )
+      |> TestServer.tagged("LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    assert_raise Mailroom.IMAP.CommandError, fn -> IMAP.append(client, "Missing", "Hi") end
+
+    # The literal is dropped, so the client isn't left holding new commands
+    IMAP.logout(client)
+  end
+
+  test "APPEND with date" do
+    server = TestServer.start(ssl: true)
+
+    date = %DateTime{
+      year: 2026,
+      month: 3,
+      day: 5,
+      hour: 9,
+      minute: 5,
+      second: 7,
+      microsecond: {0, 0},
+      utc_offset: -16200,
+      std_offset: 0,
+      time_zone: "America/Caracas",
+      zone_abbr: "-0430"
+    }
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on(
+        "A002 APPEND \"Archive\" \" 5-Mar-2026 09:05:07 -0430\" {2}\r\n",
+        "+ Ready for literal data\r\n"
+      )
+      |> TestServer.on("Hi\r\n", "A002 OK APPEND completed\r\n")
+      |> TestServer.on("A003 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A003 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    assert client == IMAP.append(client, "Archive", "Hi", [], date: date)
+
+    IMAP.logout(client)
+  end
+
+  test "APPEND with invalid arguments raises without affecting the connection" do
+    server = TestServer.start(ssl: true)
+
+    TestServer.expect(server, fn expectations ->
+      expectations
+      |> TestServer.tagged(:connect, "* OK IMAP ready\r\n")
+      |> TestServer.tagged("LOGIN \"test@example.com\" \"P@55w0rD\"\r\n", [
+        "* CAPABILITY (IMAPrev4)\r\n",
+        "OK test@example.com authenticated (Success)\r\n"
+      ])
+      |> TestServer.on("A002 APPEND \"INBOX\" {2}\r\n", "+ Ready for literal data\r\n")
+      |> TestServer.on("Hi\r\n", "A002 OK APPEND completed\r\n")
+      |> TestServer.on("A003 LOGOUT\r\n", [
+        "* BYE We're out of here\r\n",
+        "A003 OK Logged out\r\n"
+      ])
+    end)
+
+    assert {:ok, client} =
+             IMAP.connect(server.address, "test@example.com", "P@55w0rD",
+               port: server.port,
+               ssl: true,
+               ssl_opts: [verify: :verify_none],
+               debug: @debug
+             )
+
+    assert_raise ArgumentError,
+                 "expected :date to be a DateTime, got: ~N[2026-03-05 09:05:07]",
+                 fn ->
+                   IMAP.append(client, "Sent", "Hi", [], date: ~N[2026-03-05 09:05:07])
+                 end
+
+    assert_raise FunctionClauseError, fn -> IMAP.append(client, "Sent", "Hi", [:unknown]) end
+    assert_raise FunctionClauseError, fn -> IMAP.append(client, :sent, "Hi") end
+
+    assert client == IMAP.append(client, :inbox, "Hi")
+
+    IMAP.logout(client)
+  end
+
   test "UID COPY" do
     server = TestServer.start(ssl: true)
 
