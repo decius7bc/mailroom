@@ -3,6 +3,8 @@ defmodule Mailroom.IMAP.UtilsTest do
 
   import Mailroom.IMAP.Utils
 
+  doctest Mailroom.IMAP.Utils
+
   describe "parse_list/1" do
     test "with simple list" do
       assert parse_list("(one two three)") == {["one", "two", "three"], ""}
@@ -227,6 +229,44 @@ defmodule Mailroom.IMAP.UtilsTest do
   describe "parse_list/1 with empty binary" do
     test "returns accumulated result" do
       assert parse_list("") == {[], ""}
+    end
+  end
+
+  describe "format_timestamp/1" do
+    @date_times [
+      {~U[2026-03-05 09:05:07Z], " 5-Mar-2026 09:05:07 +0000"},
+      {%DateTime{
+         year: 2026,
+         month: 12,
+         day: 24,
+         hour: 23,
+         minute: 59,
+         second: 0,
+         microsecond: {0, 0},
+         utc_offset: 3600,
+         std_offset: 3600,
+         time_zone: "Europe/Berlin",
+         zone_abbr: "CEST"
+       }, "24-Dec-2026 23:59:00 +0200"},
+      {%DateTime{
+         year: 999,
+         month: 1,
+         day: 1,
+         hour: 0,
+         minute: 0,
+         second: 0,
+         microsecond: {123_456, 6},
+         utc_offset: -16200,
+         std_offset: 0,
+         time_zone: "America/Caracas",
+         zone_abbr: "-0430"
+       }, " 1-Jan-0999 00:00:00 -0430"}
+    ]
+
+    test "formats as an IMAP date-time" do
+      for {date_time, expected} <- @date_times do
+        assert format_timestamp(date_time) == expected
+      end
     end
   end
 end

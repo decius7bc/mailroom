@@ -212,6 +212,62 @@ defmodule Mailroom.IMAP.Utils do
   def parse_number(_, acc),
     do: String.to_integer(acc)
 
+  @doc """
+  Formats a `DateTime` as an IMAP date-time (RFC 3501), as used by `APPEND`:
+  `dd-Mon-yyyy hh:mm:ss +zzzz`, the day padded with a space. The offset is the
+  date-time's own, including any daylight saving time.
+
+  Uses `Calendar.strftime/2` where available (Elixir 1.11 and later), and
+  a hand-written implementation otherwise.
+
+  ## Examples
+
+      iex> format_timestamp(~U[2026-03-05 09:05:07Z])
+      " 5-Mar-2026 09:05:07 +0000"
+
+      iex> format_timestamp(%{
+      ...>   ~U[2026-12-24 23:59:00Z]
+      ...>   | utc_offset: 3600,
+      ...>     std_offset: 3600,
+      ...>     time_zone: "Europe/Berlin",
+      ...>     zone_abbr: "CEST"
+      ...> })
+      "24-Dec-2026 23:59:00 +0200"
+
+  """
+  @spec format_timestamp(DateTime.t()) :: String.t()
+  if Code.ensure_loaded?(Calendar) && function_exported?(Calendar, :strftime, 2) do
+    def format_timestamp(%DateTime{} = date_time),
+      do: Calendar.strftime(date_time, "%_d-%b-%Y %H:%M:%S %z")
+  else
+    def format_timestamp(%DateTime{} = date_time) do
+      offset = date_time.utc_offset + date_time.std_offset
+      sign = if offset < 0, do: "-", else: "+"
+      offset_minutes = div(abs(offset), 60)
+
+      IO.iodata_to_binary([
+        String.pad_leading(Integer.to_string(date_time.day), 2),
+        "-",
+        Enum.at(~w[Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec], date_time.month - 1),
+        "-",
+        String.pad_leading(Integer.to_string(date_time.year), 4, "0"),
+        " ",
+        pad_two_digits(date_time.hour),
+        ":",
+        pad_two_digits(date_time.minute),
+        ":",
+        pad_two_digits(date_time.second),
+        " ",
+        sign,
+        pad_two_digits(div(offset_minutes, 60)),
+        pad_two_digits(rem(offset_minutes, 60))
+      ])
+    end
+
+    # Zero-pads to two digits: pad_two_digits(7) #=> "07", pad_two_digits(42) #=> "42"
+    defp pad_two_digits(number), do: String.pad_leading(Integer.to_string(number), 2, "0")
+  end
+
   def parse_timestamp(
         <<date::binary-size(2), "-", month::binary-size(3), "-", year::binary-size(4), " ",
           hour::binary-size(2), ":", minute::binary-size(2), ":", second::binary-size(2), " ",
